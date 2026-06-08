@@ -18,7 +18,7 @@ def ensure_model_downloaded(model_path: Path, url: str, force_download: bool = F
         model_path.parent.mkdir(parents=True, exist_ok=True)
         temp_file = model_path.with_suffix(".tmp")
         try:
-            response = requests.get(url, stream=True, timeout=300)
+            response = requests.get(url, stream=True, timeout=30)
             response.raise_for_status()
             total_size = int(response.headers.get("content-length", 0))
             with open(temp_file, "wb") as f:

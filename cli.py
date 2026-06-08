@@ -60,8 +60,18 @@ Examples:
         "--model",
         type=str,
         default="lama",
-        choices=["lama", "e2fgvi_hq"],
-        help="Model to use for watermark removal (default: lama). Options: lama (fast, may flicker), e2fgvi_hq (time consistent, slower)",
+        choices=["lama", "e2fgvi_hq", "propainter", "mat", "migan", "fcf", "sd_inpaint", "powerpaint"],
+        help="Inpainting engine (default: lama). lama/mat/migan/fcf: per-frame GAN "
+        "(fast); e2fgvi_hq/propainter: temporal video (propainter = best quality); "
+        "sd_inpaint/powerpaint: diffusion, context-aware, needs --prompt (slow).",
+    )
+
+    parser.add_argument(
+        "--prompt",
+        type=str,
+        default="",
+        help="Prompt for diffusion engines (sd_inpaint/powerpaint), e.g. "
+        "'forest gravel road, photorealistic'. Ignored by GAN engines.",
     )
 
     parser.add_argument(
@@ -83,6 +93,17 @@ Examples:
         action="store_true",
         default=False,
         help="Enable BF16 inference for E2FGVI_HQ model (CUDA only, ~2x faster)",
+    )
+
+    parser.add_argument(
+        "--region",
+        type=float,
+        nargs=4,
+        metavar=("FX1", "FY1", "FX2", "FY2"),
+        default=None,
+        help="Manual region as fractions 0-1 of frame size (left top right bottom). "
+        "Applied to every frame, skips the detector. Use for logos the detector "
+        "misses, e.g. Google Veo: --region 0.72 0.88 0.99 0.99",
     )
 
     args = parser.parse_args()
@@ -153,6 +174,7 @@ def main():
             detect_batch_size: int = 4,
             enable_torch_compile: bool = False,
             use_bf16: bool = False,
+            prompt: str = "",
         ):
             self.input_folder = input_folder
             self.output_folder = output_folder
@@ -162,6 +184,7 @@ def main():
                 enable_torch_compile=enable_torch_compile,
                 detect_batch_size=detect_batch_size,
                 use_bf16=use_bf16,
+                prompt=prompt,
             )
             self.console = console
 
@@ -254,7 +277,11 @@ def main():
                                 last_progress[0] = prog
 
                         self.demark_world.run(
-                            input_path, output_path, progress_callback, quiet=args.quiet
+                            input_path,
+                            output_path,
+                            progress_callback,
+                            quiet=args.quiet,
+                            manual_region=tuple(args.region) if args.region else None,
                         )
 
                         if last_progress[0] < 100:
@@ -362,9 +389,7 @@ def main():
             console.print()
 
     try:
-        cleaner_type = (
-            CleanerType.LAMA if args.model == "lama" else CleanerType.E2FGVI_HQ
-        )
+        cleaner_type = CleanerType(args.model)
         processor = BatchProcessorImpl(
             input_folder,
             output_folder,
@@ -373,6 +398,7 @@ def main():
             detect_batch_size=args.batch_size,
             enable_torch_compile=args.torch_compile,
             use_bf16=args.bf16,
+            prompt=args.prompt,
         )
         processor.process_batch()
     except KeyboardInterrupt:

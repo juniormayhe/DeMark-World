@@ -5,7 +5,7 @@ from pathlib import Path
 import streamlit as st
 
 from src.demark_world.core import DeMarkWorld
-from src.demark_world.schemas import CleanerType
+from src.demark_world.schemas import CleanerType, DIFFUSION_CLEANER_TYPES
 
 st.set_page_config(
     page_title="DeMark-World | Universal Watermark Remover",
@@ -78,23 +78,40 @@ def sidebar_config():
 
         st.markdown("### Model Selection")
 
+        model_labels = {
+            CleanerType.LAMA: "🚀 LaMa (fast, GAN)",
+            CleanerType.MIGAN: "✨ MI-GAN (sharp, GAN)",
+            CleanerType.MAT: "🧩 MAT (large masks, GAN)",
+            CleanerType.FCF: "🪶 FcF (GAN)",
+            CleanerType.E2FGVI_HQ: "💎 E2FGVI-HQ (video, temporal)",
+            CleanerType.PROPAINTER: "🎬 ProPainter (video, best temporal)",
+            CleanerType.SD_INPAINT: "🎨 SD Inpaint (diffusion)",
+            CleanerType.POWERPAINT: "🖌️ PowerPaint (diffusion)",
+        }
         model_type = st.selectbox(
             "Choose Inpainting Engine:",
-            options=[CleanerType.LAMA, CleanerType.E2FGVI_HQ],
-            format_func=lambda x: {
-                CleanerType.LAMA: "🚀 LAMA (Fast & Efficient)",
-                CleanerType.E2FGVI_HQ: "💎 E2FGVI-HQ (High Fidelity)",
-            }[x],
+            options=list(model_labels.keys()),
+            format_func=lambda x: model_labels[x],
         )
 
-        # 模型介绍信息
-        if model_type == CleanerType.LAMA:
-            st.info(
-                "**LAMA**: Best for quick previews and simple watermarks. Uses Large Mask Inpainting technology."
-            )
-        else:
-            st.info(
-                "**E2FGVI-HQ**: Best for complex backgrounds. Uses flow-based propagation for temporal consistency (GPU Recommended)."
+        model_info = {
+            CleanerType.LAMA: "**LaMa**: fast per-frame GAN. Can blur texture.",
+            CleanerType.MIGAN: "**MI-GAN**: sharp, fast per-frame GAN. Good first upgrade over LaMa.",
+            CleanerType.MAT: "**MAT**: GAN tuned for large masks.",
+            CleanerType.FCF: "**FcF**: per-frame GAN inpainter.",
+            CleanerType.E2FGVI_HQ: "**E2FGVI-HQ**: flow-based video inpainting, temporally consistent but slow.",
+            CleanerType.PROPAINTER: "**ProPainter**: SOTA video inpainting (flow propagation + transformer). Best temporal consistency + context. GPU-heavy.",
+            CleanerType.SD_INPAINT: "**SD Inpaint**: diffusion, completes region from context. Slow, per-frame (mild flicker). Uses the prompt below.",
+            CleanerType.POWERPAINT: "**PowerPaint**: diffusion inpainting, best spatial quality. Slow, per-frame. Uses the prompt below.",
+        }
+        st.info(model_info[model_type])
+
+        prompt = ""
+        if model_type in DIFFUSION_CLEANER_TYPES:
+            prompt = st.text_input(
+                "Prompt (describe the background to paint):",
+                value="clean photorealistic background, no logo, no watermark",
+                help="What should fill the masked region, e.g. 'forest gravel road, dusk'.",
             )
 
         st.markdown("---")
@@ -106,7 +123,7 @@ def sidebar_config():
         st.markdown("---")
         st.caption("v1.0.0 | Built with Streamlit")
 
-        return model_type
+        return model_type, prompt
 
 
 def main():
@@ -120,14 +137,20 @@ def main():
     )
 
     # --- 侧边栏 & 模型加载逻辑 ---
-    selected_model = sidebar_config()
+    selected_model, prompt = sidebar_config()
 
-    # 如果模型发生变化或未加载，则重新加载
-    if st.session_state.sora_wm is None or st.session_state.get("current_model") != selected_model:
+    # 模型或 prompt(扩散模型) 变化时重新加载
+    needs_reload = (
+        st.session_state.sora_wm is None
+        or st.session_state.get("current_model") != selected_model
+        or st.session_state.get("current_prompt") != prompt
+    )
+    if needs_reload:
         with st.spinner(f"⚙️ Initializing {selected_model.value.upper()} engine..."):
             try:
-                st.session_state.sora_wm = DeMarkWorld(cleaner_type=selected_model)
+                st.session_state.sora_wm = DeMarkWorld(cleaner_type=selected_model, prompt=prompt)
                 st.session_state.current_model = selected_model
+                st.session_state.current_prompt = prompt
                 st.toast(f"Engine switched to {selected_model.value.upper()}", icon="✅")
             except Exception as e:
                 st.error(f"Failed to load model: {e}")
@@ -189,13 +212,16 @@ def main():
                         unsafe_allow_html=True,
                     )
 
+            # 手动区域 (用于自动检测无法识别的 logo, 如 Google Veo)
+            manual_region = manual_region_controls()
+
             # 处理按钮栏
             st.markdown("---")
             col_btn_1, col_btn_2, col_btn_3 = st.columns([1, 2, 1])
 
             with col_btn_2:
                 if st.button("🪄 Start Magic Removal", type="primary", use_container_width=True):
-                    process_single_video(uploaded_file)
+                    process_single_video(uploaded_file, manual_region)
 
     # === Tab 2: 批量处理 ===
     with tab_batch:
@@ -238,10 +264,53 @@ def main():
                         )
 
 
+# --- 手动区域控件 ---
+
+# 预设区域 (x1, y1, x2, y2)，单位为画面百分比 0-100
+REGION_PRESETS = {
+    "Veo sparkle (bottom-right)": (86, 78, 96, 93),  # default, tuned to Veo logo
+    "Bottom-right (wide)": (78, 80, 99, 99),
+    "Bottom-left": (1, 80, 22, 99),
+    "Top-right": (78, 1, 99, 20),
+    "Top-left": (1, 1, 22, 20),
+    "Custom": (86, 78, 96, 93),
+}
+
+
+def manual_region_controls():
+    """显示手动区域控件，返回 (fx1, fy1, fx2, fy2) 分数 0-1 或 None。"""
+    with st.expander("🎯 Manual Region (required for Google Veo logo)", expanded=True):
+        st.caption(
+            "⚠️ The detector does NOT recognize the Google Veo logo, so it is "
+            "never removed automatically. You MUST tick the box below to inpaint "
+            "a fixed rectangle on every frame. The default preset targets Veo's "
+            "sparkle; values are percentages of the frame, (0,0) is top-left."
+        )
+        use_manual = st.checkbox("Enable manual region", value=False)
+
+        preset = st.selectbox("Preset position", list(REGION_PRESETS.keys()), index=0)
+        d = REGION_PRESETS[preset]
+
+        # key 包含 preset，切换预设时重建控件以套用新的默认值
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            x1 = st.number_input("Left %", 0, 100, d[0], key=f"mr_x1_{preset}")
+        with col2:
+            y1 = st.number_input("Top %", 0, 100, d[1], key=f"mr_y1_{preset}")
+        with col3:
+            x2 = st.number_input("Right %", 0, 100, d[2], key=f"mr_x2_{preset}")
+        with col4:
+            y2 = st.number_input("Bottom %", 0, 100, d[3], key=f"mr_y2_{preset}")
+
+        if not use_manual:
+            return None
+        return (x1 / 100, y1 / 100, x2 / 100, y2 / 100)
+
+
 # --- 处理逻辑函数 ---
 
 
-def process_single_video(uploaded_file):
+def process_single_video(uploaded_file, manual_region=None):
     """处理单个视频的逻辑"""
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -268,7 +337,12 @@ def process_single_video(uploaded_file):
                     status_container.info("🎵 Re-encoding audio track...")
 
             # 运行核心模型
-            st.session_state.sora_wm.run(input_path, output_path, progress_callback=update_progress)
+            st.session_state.sora_wm.run(
+                input_path,
+                output_path,
+                progress_callback=update_progress,
+                manual_region=manual_region,
+            )
 
             # 读取结果
             with open(output_path, "rb") as f:
