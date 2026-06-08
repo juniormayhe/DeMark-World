@@ -7,7 +7,7 @@ from tqdm import tqdm
 
 import ffmpeg
 from src.demark_world.configs import DEFAULT_DETECT_BATCH_SIZE, ENABLE_E2FGVI_HQ_TORCH_COMPILE
-from src.demark_world.schemas import CleanerType
+from src.demark_world.schemas import CleanerType, IMAGE_CLEANER_TYPES
 from src.demark_world.utils.devices_utils import is_bf16_supported
 from src.demark_world.utils.imputation_utils import (
     find_2d_data_bkps,
@@ -29,9 +29,12 @@ class DeMarkWorld:
         enable_torch_compile: bool = ENABLE_E2FGVI_HQ_TORCH_COMPILE,
         detect_batch_size: int = DEFAULT_DETECT_BATCH_SIZE,
         use_bf16: bool = is_bf16_supported(),
+        prompt: str = "",
     ):
         self.detector = DeMarkWorldDetector()
-        self.cleaner = WaterMarkCleaner(cleaner_type, enable_torch_compile, use_bf16=use_bf16)
+        self.cleaner = WaterMarkCleaner(
+            cleaner_type, enable_torch_compile, use_bf16=use_bf16, prompt=prompt
+        )
         self.cleaner_type = cleaner_type
         self.detect_batch_size = detect_batch_size
 
@@ -41,6 +44,7 @@ class DeMarkWorld:
         output_video_dir_path: Path | None = None,
         progress_callback: Callable[[int], None] | None = None,
         quiet: bool = False,
+        manual_region: tuple[float, float, float, float] | None = None,
     ):
         if output_video_dir_path is None:
             output_video_dir_path = input_video_dir_path.parent / "watermark_removed"
@@ -73,6 +77,7 @@ class DeMarkWorld:
                     output_video_path,
                     progress_callback=batch_progress_callback,
                     quiet=quiet,
+                    manual_region=manual_region,
                 )
             else:
                 self.run(
@@ -80,6 +85,7 @@ class DeMarkWorld:
                     output_video_path,
                     progress_callback=None,
                     quiet=quiet,
+                    manual_region=manual_region,
                 )
 
     def run(
@@ -88,6 +94,7 @@ class DeMarkWorld:
         output_video_path: Path,
         progress_callback: Callable[[int], None] | None = None,
         quiet: bool = False,
+        manual_region: tuple[float, float, float, float] | None = None,
     ):
         input_video_loader = VideoLoader(input_video_path)
         output_video_path.parent.mkdir(parents=True, exist_ok=True)
@@ -124,30 +131,72 @@ class DeMarkWorld:
             .run_async(pipe_stdin=True)
         )
 
-        frame_bboxes = {}
-        detect_missed = []
-        bbox_centers = []
-        bboxes = []
-        if not quiet:
-            logger.debug(
-                f"total frames: {total_frames}, fps: {fps}, width: {width}, height: {height}"
-            )
-        # Batch detection: accumulate frames and process in batches
-        batch_frames = []
-        batch_indices = []
+        # Manual region override: apply a fixed rectangle to every frame and
+        # skip YOLO detection entirely. manual_region is (fx1, fy1, fx2, fy2)
+        # as fractions 0-1 of the frame size. Use this when the detector does
+        # not recognize a logo (e.g. Google Veo).
+        if manual_region is not None:
+            fx1, fy1, fx2, fy2 = manual_region
+            x1 = max(0, min(int(fx1 * width), width))
+            y1 = max(0, min(int(fy1 * height), height))
+            x2 = max(0, min(int(fx2 * width), width))
+            y2 = max(0, min(int(fy2 * height), height))
+            px_bbox = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+            if not quiet:
+                logger.debug(f"Manual region enabled, bbox (px): {px_bbox}")
+            frame_bboxes = {i: {"bbox": px_bbox} for i in range(total_frames)}
+            bkps_full = [0, total_frames]
+        else:
+            frame_bboxes = {}
+            detect_missed = []
+            bbox_centers = []
+            bboxes = []
+            if not quiet:
+                logger.debug(
+                    f"total frames: {total_frames}, fps: {fps}, width: {width}, height: {height}"
+                )
+            # Batch detection: accumulate frames and process in batches
+            batch_frames = []
+            batch_indices = []
 
-        for idx, frame in enumerate(
-            tqdm(
-                input_video_loader,
-                total=total_frames,
-                desc="Detect watermarks",
-                disable=quiet,
-            )
-        ):
-            batch_frames.append(frame)
-            batch_indices.append(idx)
+            for idx, frame in enumerate(
+                tqdm(
+                    input_video_loader,
+                    total=total_frames,
+                    desc="Detect watermarks",
+                    disable=quiet,
+                )
+            ):
+                batch_frames.append(frame)
+                batch_indices.append(idx)
 
-            if len(batch_frames) >= self.detect_batch_size:
+                if len(batch_frames) >= self.detect_batch_size:
+                    batch_results = self.detector.detect_batch(
+                        batch_frames, batch_size=self.detect_batch_size
+                    )
+
+                    for batch_idx, detection_result in zip(batch_indices, batch_results):
+                        if detection_result["detected"]:
+                            frame_bboxes[batch_idx] = {"bbox": detection_result["bbox"]}
+                            x1, y1, x2, y2 = detection_result["bbox"]
+                            bbox_centers.append((int((x1 + x2) / 2), int((y1 + y2) / 2)))
+                            bboxes.append((x1, y1, x2, y2))
+                        else:
+                            frame_bboxes[batch_idx] = {"bbox": None}
+                            detect_missed.append(batch_idx)
+                            bbox_centers.append(None)
+                            bboxes.append(None)
+
+                        # 10% - 50%
+                        if progress_callback and batch_idx % 10 == 0:
+                            progress = 10 + int((batch_idx / total_frames) * 40)
+                            progress_callback(progress)
+
+                    batch_frames.clear()
+                    batch_indices.clear()
+
+            # Process remaining frames if any
+            if batch_frames:
                 batch_results = self.detector.detect_batch(
                     batch_frames, batch_size=self.detect_batch_size
                 )
@@ -168,82 +217,56 @@ class DeMarkWorld:
                     if progress_callback and batch_idx % 10 == 0:
                         progress = 10 + int((batch_idx / total_frames) * 40)
                         progress_callback(progress)
+            if not quiet:
+                logger.debug(f"detect missed frames: {detect_missed}")
+            bkps_full = [0, total_frames]
+            if detect_missed:
+                # 1. find the bkps of the bbox centers
+                bkps = find_2d_data_bkps(bbox_centers)
+                # add the start and end position, to form the complete interval boundaries
+                bkps_full = [0] + bkps + [total_frames]
+                # bkps_full = bkps_full[0] + bkps + bkps_full[1]
+                # logger.debug(f"bkps intervals: {bkps_full}")
 
-                batch_frames.clear()
-                batch_indices.clear()
+                # 2. calculate the average bbox of each interval
+                interval_bboxes = get_interval_average_bbox(bboxes, bkps_full)
+                # logger.debug(f"interval average bboxes: {interval_bboxes}")
 
-        # Process remaining frames if any
-        if batch_frames:
-            batch_results = self.detector.detect_batch(
-                batch_frames, batch_size=self.detect_batch_size
-            )
+                # 3. find the interval index of each missed frame
+                missed_intervals = find_idxs_interval(detect_missed, bkps_full)
+                # logger.debug(
+                #     f"missed frame intervals: {list(zip(detect_missed, missed_intervals))}"
+                # )
 
-            for batch_idx, detection_result in zip(batch_indices, batch_results):
-                if detection_result["detected"]:
-                    frame_bboxes[batch_idx] = {"bbox": detection_result["bbox"]}
-                    x1, y1, x2, y2 = detection_result["bbox"]
-                    bbox_centers.append((int((x1 + x2) / 2), int((y1 + y2) / 2)))
-                    bboxes.append((x1, y1, x2, y2))
-                else:
-                    frame_bboxes[batch_idx] = {"bbox": None}
-                    detect_missed.append(batch_idx)
-                    bbox_centers.append(None)
-                    bboxes.append(None)
+                # 4. fill the missed frames with the average bbox of the corresponding interval
+                for missed_idx, interval_idx in zip(detect_missed, missed_intervals):
+                    if (
+                        interval_idx < len(interval_bboxes)
+                        and interval_bboxes[interval_idx] is not None
+                    ):
+                        frame_bboxes[missed_idx]["bbox"] = interval_bboxes[interval_idx]
+                        if not quiet:
+                            logger.debug(
+                                f"Filled missed frame {missed_idx} with bbox:\n"
+                                f" {interval_bboxes[interval_idx]}"
+                            )
+                    else:
+                        # if the interval has no valid bbox, use the previous and next frame to complete (fallback strategy)
+                        before = max(missed_idx - 1, 0)
+                        after = min(missed_idx + 1, total_frames - 1)
+                        before_box = frame_bboxes[before]["bbox"]
+                        after_box = frame_bboxes[after]["bbox"]
+                        if before_box:
+                            frame_bboxes[missed_idx]["bbox"] = before_box
+                        elif after_box:
+                            frame_bboxes[missed_idx]["bbox"] = after_box
+            else:
+                del bboxes
+                del bbox_centers
+                del detect_missed
 
-                # 10% - 50%
-                if progress_callback and batch_idx % 10 == 0:
-                    progress = 10 + int((batch_idx / total_frames) * 40)
-                    progress_callback(progress)
-        if not quiet:
-            logger.debug(f"detect missed frames: {detect_missed}")
-        bkps_full = [0, total_frames]
-        if detect_missed:
-            # 1. find the bkps of the bbox centers
-            bkps = find_2d_data_bkps(bbox_centers)
-            # add the start and end position, to form the complete interval boundaries
-            bkps_full = [0] + bkps + [total_frames]
-            # bkps_full = bkps_full[0] + bkps + bkps_full[1]
-            # logger.debug(f"bkps intervals: {bkps_full}")
-
-            # 2. calculate the average bbox of each interval
-            interval_bboxes = get_interval_average_bbox(bboxes, bkps_full)
-            # logger.debug(f"interval average bboxes: {interval_bboxes}")
-
-            # 3. find the interval index of each missed frame
-            missed_intervals = find_idxs_interval(detect_missed, bkps_full)
-            # logger.debug(
-            #     f"missed frame intervals: {list(zip(detect_missed, missed_intervals))}"
-            # )
-
-            # 4. fill the missed frames with the average bbox of the corresponding interval
-            for missed_idx, interval_idx in zip(detect_missed, missed_intervals):
-                if (
-                    interval_idx < len(interval_bboxes)
-                    and interval_bboxes[interval_idx] is not None
-                ):
-                    frame_bboxes[missed_idx]["bbox"] = interval_bboxes[interval_idx]
-                    if not quiet:
-                        logger.debug(
-                            f"Filled missed frame {missed_idx} with bbox:\n"
-                            f" {interval_bboxes[interval_idx]}"
-                        )
-                else:
-                    # if the interval has no valid bbox, use the previous and next frame to complete (fallback strategy)
-                    before = max(missed_idx - 1, 0)
-                    after = min(missed_idx + 1, total_frames - 1)
-                    before_box = frame_bboxes[before]["bbox"]
-                    after_box = frame_bboxes[after]["bbox"]
-                    if before_box:
-                        frame_bboxes[missed_idx]["bbox"] = before_box
-                    elif after_box:
-                        frame_bboxes[missed_idx]["bbox"] = after_box
-        else:
-            del bboxes
-            del bbox_centers
-            del detect_missed
-
-        if self.cleaner_type == CleanerType.LAMA:
-            ## 1. Lama Cleaner Strategy.
+        if self.cleaner_type in IMAGE_CLEANER_TYPES:
+            ## 1. Per-frame image inpainting strategy (LaMa / MAT / MI-GAN / FcF / SD / PowerPaint).
             input_video_loader = VideoLoader(input_video_path)
             for idx, frame in enumerate(
                 tqdm(
@@ -353,6 +376,30 @@ class DeMarkWorld:
                         if progress_callback and frame_counter % 10 == 0:
                             progress = 50 + int((frame_counter / total_frames) * 45)
                             progress_callback(progress)
+        elif self.cleaner_type == CleanerType.PROPAINTER:
+            ## 3. ProPainter Strategy: temporally-consistent, processes the whole clip.
+            input_video_loader = VideoLoader(input_video_path)
+            frames_bgr = np.array(input_video_loader.get_slice(0, total_frames))
+            frames_rgb = frames_bgr[:, :, :, ::-1].copy()
+
+            masks = np.zeros((len(frames_rgb), height, width), dtype=np.uint8)
+            for idx in range(len(frames_rgb)):
+                bbox = frame_bboxes[idx]["bbox"]
+                if bbox is not None:
+                    x1, y1, x2, y2 = bbox
+                    masks[idx][y1:y2, x1:x2] = 255
+
+            if progress_callback:
+                progress_callback(55)
+            cleaned_frames = self.cleaner.clean(frames_rgb, masks)
+
+            for idx in range(len(cleaned_frames)):
+                # Convert RGB back to BGR for FFmpeg output (expects bgr24 format)
+                cleaned_frame_bgr = cleaned_frames[idx][:, :, ::-1]
+                process_out.stdin.write(cleaned_frame_bgr.astype(np.uint8).tobytes())
+                if progress_callback and idx % 10 == 0:
+                    progress = 50 + int((idx / total_frames) * 45)
+                    progress_callback(progress)
 
         process_out.stdin.close()
         process_out.wait()

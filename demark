@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# demark — activate venv and run DeMark-World.
+#
+# Usage:
+#   ./demark                 Launch Streamlit GUI (app.py)
+#   ./demark gui             Launch Streamlit GUI explicitly
+#   ./demark cli [args...]   Run batch CLI (cli.py), e.g. -i in -o out
+#   ./demark <args...>       Any args (starting with -) go to the CLI
+#
+# Examples:
+#   ./demark
+#   ./demark cli -i ./input -o ./output
+#   ./demark -i ./input -o ./output --model e2fgvi_hq
+
+set -euo pipefail
+
+# Resolve repo dir (where this script lives), following symlinks so the
+# PATH symlink in ~/.local/bin still points back at the real repo.
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+REPO_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+cd "$REPO_DIR"
+
+VENV="$REPO_DIR/.venv"
+if [[ ! -d "$VENV" ]]; then
+  echo "venv missing at $VENV — run 'uv sync' first." >&2
+  exit 1
+fi
+
+# Activate.
+# shellcheck disable=SC1091
+source "$VENV/bin/activate"
+
+mode="${1:-gui}"
+case "$mode" in
+  gui)
+    exec streamlit run app.py
+    ;;
+  cli)
+    shift
+    exec python cli.py "$@"
+    ;;
+  -*)
+    # Args look like CLI flags — send them to the CLI.
+    exec python cli.py "$@"
+    ;;
+  *)
+    echo "Unknown mode: $mode (use gui|cli or pass CLI flags)" >&2
+    exit 1
+    ;;
+esac
