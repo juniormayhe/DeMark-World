@@ -153,15 +153,9 @@ class ProPainterCleaner:
         roi_frames = np.ascontiguousarray(frames[:, y1:y2, x1:x2, :])
         roi_masks = np.ascontiguousarray(masks[:, y1:y2, x1:x2])
 
-        inpainted_fwd = self._inpaint_sequence(roi_frames, roi_masks)
-
         if self.color_match:
-            # Check whether the scene has a large brightness transition across
-            # the clip (e.g. dark→bright fog).  ProPainter's forward-only
-            # optical-flow propagation bleeds dark-frame content into bright
-            # frames.  When detected, run a second reversed pass so bright
-            # frames fill from bright-context instead, then pick the fill that
-            # better matches each frame's surrounding context.
+            # Compute per-frame border-ring luminance to detect brightness
+            # transitions (dark→bright or bright→dark across the clip).
             bw = self.border_width
             kernel = np.ones((bw * 2 + 1, bw * 2 + 1), np.uint8)
 
@@ -177,33 +171,42 @@ class ProPainterCleaner:
             lum_range = max(border_lums) - min(border_lums)
 
             if lum_range > 60:
-                # Large lighting transition detected — run ProPainter reversed.
+                # Large lighting transition detected.  Split the clip into
+                # brightness-consistent segments and run ProPainter separately
+                # on each so flow propagation never crosses a scene-brightness
+                # boundary.  Segments are determined by cumulative luminance
+                # drift from the start of the current segment (threshold 50).
+                # Minimum segment length = 8 to keep ProPainter happy.
+                DRIFT_THRESH = 50.0
+                MIN_SEG = 8
+                splits = [0]
+                seg_start_lum = border_lums[0]
+                for t in range(1, T):
+                    if abs(border_lums[t] - seg_start_lum) > DRIFT_THRESH:
+                        if t - splits[-1] >= MIN_SEG:
+                            splits.append(t)
+                            seg_start_lum = border_lums[t]
+                splits.append(T)
+                segments = [(splits[i], splits[i + 1]) for i in range(len(splits) - 1)]
                 logger.debug(
                     f"ProPainter: brightness range {lum_range:.0f} > 60, "
-                    "running bidirectional pass to fix dark→bright fill."
+                    f"segmented into {len(segments)} lighting segments: {segments}"
                 )
-                inpainted_rev = self._inpaint_sequence(
-                    roi_frames[::-1], roi_masks[::-1]
-                )[::-1]
 
-                # Per frame: use whichever fill is closer to the border context.
-                inpainted_roi = inpainted_fwd.copy()
-                for t in range(T):
-                    mb = (roi_masks[t] > 0)
-                    if not mb.any():
-                        continue
-                    bl = border_lums[t]
-                    fwd_diff = abs(bl - float(inpainted_fwd[t][mb].mean()))
-                    rev_diff = abs(bl - float(inpainted_rev[t][mb].mean()))
-                    if rev_diff < fwd_diff:
-                        inpainted_roi[t] = inpainted_rev[t]
+                parts = []
+                for seg_s, seg_e in segments:
+                    part = self._inpaint_sequence(
+                        roi_frames[seg_s:seg_e], roi_masks[seg_s:seg_e]
+                    )
+                    parts.append(part)
+                inpainted_roi = np.concatenate(parts, axis=0)
             else:
-                inpainted_roi = inpainted_fwd
+                inpainted_roi = self._inpaint_sequence(roi_frames, roi_masks)
 
             # Final mild mean shift to remove any residual tint.
             inpainted_roi = self._mean_shift(inpainted_roi, roi_frames, roi_masks)
         else:
-            inpainted_roi = inpainted_fwd
+            inpainted_roi = self._inpaint_sequence(roi_frames, roi_masks)
 
         # Paste the inpainted ROI back into a copy of the originals.
         out = frames.copy()
