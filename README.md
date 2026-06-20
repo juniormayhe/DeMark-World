@@ -49,7 +49,7 @@ Moving beyond just Sora v2 in [SoraWatermarkCleaner](https://github.com/linkedli
 | Feature | Details |
 |---|---|
 | **Universal detection** | Works with Sora, Runway, Pika, Kling, Veo, and more |
-| **2 inpainting backends** | LaMa (fast) · E2FGVI-HQ (temporally consistent) |
+| **8 inpainting engines** | Per-frame GAN: LaMa · MAT · MiGAN · FcF (fast) · Diffusion: SD-Inpaint · PowerPaint (context-aware, needs `--prompt`) · Temporal video: E2FGVI-HQ · ProPainter (best quality) |
 | **Batch YOLO detection** | Processes frames in GPU batches (`--batch-size 4`) for ~2× detection throughput |
 | **BF16 inference** | Auto-enabled on supported GPUs (Ampere+) via `torch.cuda.is_bf16_supported()` |
 | **TorchCompile** | `torch.compile` with artifact caching for persistent speedup across runs |
@@ -116,6 +116,13 @@ demark-world -i /path/to/videos -o /path/to/output
 
 # High quality, time-consistent (E2FGVI-HQ)
 demark-world -i /path/to/videos -o /path/to/output --model e2fgvi_hq
+
+# Best quality, time-consistent (ProPainter)
+demark-world -i /path/to/videos -o /path/to/output --model propainter --bf16
+
+# Google Veo / Gemini "spark" (animated ✦, bottom-right): the detector misses it,
+# so target it with a manual region (fractions: left top right bottom)
+demark-world -i /path/to/videos -o /path/to/output --model propainter --region 0.88 0.78 0.99 0.93 --bf16
 
 # Max performance on CUDA (BF16 + TorchCompile, auto-enabled on supported GPUs)
 demark-world -i /path/to/videos -o /path/to/output --model e2fgvi_hq --torch-compile
